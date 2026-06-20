@@ -179,7 +179,9 @@ class ClientAcceptThread(threading.Thread):
                         self.skip_non_idr = True
                         print(f"[Video] New client thread created with skip_non_idr=True, accept thread flag reset")
                         sys.stdout.flush()
-                        self.connector.prime_video_queue(thread.queue)
+                        # Skip priming with cached frames to avoid sending corrupted first frame
+                        # Instead, wait for the next fresh IDR frame from the camera
+                        # self.connector.prime_video_queue(thread.queue)
                     # Ensure livestream is running (idempotent due to debouncing)
                     self.connector.schedule_start_livestream()
                     self.my_threads.append(thread)
