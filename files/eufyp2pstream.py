@@ -179,9 +179,13 @@ class ClientAcceptThread(threading.Thread):
                         self.skip_non_idr = True
                         print(f"[Video] New client thread created with skip_non_idr=True, accept thread flag reset")
                         sys.stdout.flush()
-                        # Skip priming with cached frames to avoid sending corrupted first frame
-                        # Instead, wait for the next fresh IDR frame from the camera
-                        # self.connector.prime_video_queue(thread.queue)
+                        # Try cached SPS/PPS immediately. If unavailable, wait only
+                        # until the live stream supplies a complete decoder configuration.
+                        primed = self.connector.prime_video_queue(thread.queue)
+                        thread.skip_non_idr = not primed
+                        self.skip_non_idr = not primed
+                        print(f"[Video] New client primed={primed}, skip_non_idr={thread.skip_non_idr}")
+                        sys.stdout.flush()
                     # Ensure livestream is running (idempotent due to debouncing)
                     self.connector.schedule_start_livestream()
                     self.my_threads.append(thread)
@@ -415,14 +419,16 @@ class Connector:
         self.command_queue = Queue()
         
         # WebSocket event timeout detection (detect stale connections)
-        self.last_event_time = time.time()
-        self.ws_event_timeout_seconds = 60  # Reconnect if no events for 60 seconds
-        self.ws_monitor_task: Optional[asyncio.Task] = None
+        self.last_event_time = 0.0
+        self.livestream_started_at = 0.0
+        self.ws_event_timeout_seconds = 45
+        self.last_livestream_restart = 0.0
         
         # Event statistics for logging
         self.event_stats_video_count = 0
         self.event_stats_audio_count = 0
         self.event_stats_start_time = time.time()
+        self.ws_monitor_task: Optional[asyncio.Task] = None
         self.stats_reporter_task: Optional[asyncio.Task] = None
 
     def stop(self):
@@ -487,52 +493,36 @@ class Connector:
         if self.loop and not self.loop.is_closed() and not self.run_event.is_set():
             asyncio.run_coroutine_threadsafe(self._send_talkback_data(data), self.loop)
 
-    def prime_video_queue(self, queue: Queue) -> None:
-        """Best-effort: send VPS/SPS/PPS (+ last IDR) to a new client first.
+    def prime_video_queue(self, queue: Queue) -> bool:
+        """Send cached decoder configuration to a new video consumer.
 
-        This reduces ffmpeg/go2rtc start failures when the connection begins mid-stream
-        without parameter sets or a keyframe.
+        Returns True once SPS/PPS (H.264) or VPS/SPS/PPS (H.265) are complete.
+        The latest cached IDR is appended when available.
         """
-        codec = None
-        if self.video_codec:
-            codec = self.video_codec.lower()
-        elif self._last_vps or self._last_sps or self._last_pps:
-            # Use cached parameter sets even if codec metadata hasn't arrived yet.
-            codec = "hevc" if self._last_vps else "h264"
-
-        if codec is None:
-            return
+        codec = (self.video_codec or "").lower()
 
         parts: list[bytes] = []
         if "h265" in codec or "hevc" in codec:
-            if self._last_vps:
-                parts.append(self._last_vps)
-            if self._last_sps:
-                parts.append(self._last_sps)
-            if self._last_pps:
-                parts.append(self._last_pps)
-        else:  # default to H.264 style
-            if self._last_sps:
-                parts.append(self._last_sps)
-            if self._last_pps:
-                parts.append(self._last_pps)
+            if not (self._last_vps and self._last_sps and self._last_pps):
+                return False
+            parts.extend([self._last_vps, self._last_sps, self._last_pps])
+        else:
+            if not (self._last_sps and self._last_pps):
+                return False
+            parts.extend([self._last_sps, self._last_pps])
 
-        if not parts:
-            return
-
-        # If we have a cached IDR together with codec parameter sets, send it too.
         if self._last_idr:
             parts.append(self._last_idr)
 
-        # Keep this small to avoid introducing latency
         preamble = b"".join(parts)
         try:
             if self._video_buffer_shape == "list":
                 queue.put_nowait(list(preamble))
             else:
                 queue.put_nowait({"data": list(preamble)})
+            return True
         except Exception:
-            pass
+            return False
 
     def _extract_buffer_bytes(self, event_value: Any) -> Tuple[Optional[bytes], Optional[str]]:
         if isinstance(event_value, dict) and "data" in event_value and isinstance(event_value["data"], list):
@@ -665,7 +655,7 @@ class Connector:
         async with self.livestream_lock:
             current_time = time.time()
             # Debounce - don't start if we recently started
-            if self.livestream_active or (current_time - self.last_livestream_start) < 2.0:  # Reduced from 3s to 2s
+            if self.livestream_active or (current_time - self.last_livestream_start) < 0.25:
                 print(f"[LIVESTREAM] Start debounced (active={self.livestream_active})")
                 sys.stdout.flush()
                 return
@@ -827,107 +817,9 @@ class Connector:
 
     async def on_error(self, message):
         print(f" on_error - executed - {message}")
-
-    def _update_event_timestamp(self):
-        """Track that we received an event from the websocket."""
-        self.last_event_time = time.time()
-
-    async def _report_event_statistics(self) -> None:
-        """Periodically report event statistics during streaming."""
-        print("[WS_STATS] Statistics reporter started")
         sys.stdout.flush()
-        while not self.run_event.is_set():
-            try:
-                await asyncio.sleep(30)  # Report every 30 seconds
-                
-                # Only report if actively streaming
-                has_video_clients = hasattr(self, "video_thread") and self.video_thread and len(self.video_thread.queues) > 0
-                has_audio_clients = hasattr(self, "audio_thread") and self.audio_thread and len(self.audio_thread.queues) > 0
-                
-                if has_video_clients or has_audio_clients:
-                    elapsed = time.time() - self.event_stats_start_time
-                    video_rate = self.event_stats_video_count / elapsed if elapsed > 0 else 0
-                    audio_rate = self.event_stats_audio_count / elapsed if elapsed > 0 else 0
-                    print(f"[WS_STATS] {self.event_stats_video_count} video frames ({video_rate:.1f}/s), {self.event_stats_audio_count} audio frames ({audio_rate:.1f}/s) in {elapsed:.0f}s")
-                    sys.stdout.flush()
-                    
-                    # Reset counters for next period
-                    self.event_stats_video_count = 0
-                    self.event_stats_audio_count = 0
-                    self.event_stats_start_time = time.time()
-            except asyncio.CancelledError:
-                print("[WS_STATS] Statistics reporter cancelled")
-                sys.stdout.flush()
-                break
-            except Exception as e:
-                print(f"[WS_STATS] Reporter error: {e}")
-                sys.stdout.flush()
-
-    def _update_event_timestamp(self):
-        """Track that we received an event from the websocket."""
-        self.last_event_time = time.time()
-
-    async def _monitor_websocket_health(self) -> None:
-        """Monitor websocket event flow and reconnect if stale while streaming.
-        
-        Only enforce the timeout when there are active clients. If no clients are 
-        connected, it's normal to have no events.
-        """
-        print("[WS_MONITOR] Event monitor started")
-        sys.stdout.flush()
-        while not self.run_event.is_set():
-            try:
-                await asyncio.sleep(5)  # Check every 5 seconds
-                
-                # Ensure client state is refreshed before health checks.
-                if hasattr(self, "video_thread") and self.video_thread:
-                    self.video_thread.update_threads()
-                if hasattr(self, "audio_thread") and self.audio_thread:
-                    self.audio_thread.update_threads()
-
-                # Only check for stale events if there are active video/audio clients
-                has_video_clients = hasattr(self, "video_thread") and self.video_thread and len(self.video_thread.queues) > 0
-                has_audio_clients = hasattr(self, "audio_thread") and self.audio_thread and len(self.audio_thread.queues) > 0
-                ws_status = "connected" if self.ws and hasattr(self.ws, "ws") and self.ws.ws and not self.ws.ws.closed else "disconnected"
-                print(f"[WS_MONITOR] Health check: status={ws_status}, video_clients={has_video_clients}, audio_clients={has_audio_clients}, last_event_age={(time.time() - self.last_event_time):.1f}s")
-                sys.stdout.flush()
-                
-                if has_video_clients or has_audio_clients:
-                    time_since_event = time.time() - self.last_event_time
-                    if time_since_event > self.ws_event_timeout_seconds:
-                        print(f"[WS_MONITOR] ALERT: No events for {time_since_event:.1f}s with active clients (video:{has_video_clients}, audio:{has_audio_clients})!")
-                        sys.stdout.flush()
-                        if self.ws and hasattr(self.ws, "ws") and not self.ws.ws.closed:
-                            print("[WS_MONITOR] Forcing websocket close to trigger reconnect...")
-                            sys.stdout.flush()
-                            try:
-                                await self.ws.ws.close()
-                            except Exception as e:
-                                print(f"[WS_MONITOR] Error closing stale websocket: {e}")
-                                sys.stdout.flush()
-                        self.last_event_time = time.time()  # Reset timer after action
-                    else:
-                        print(f"[WS_MONITOR] Stream active: events flowing ({time_since_event:.1f}s since last event)")
-                        sys.stdout.flush()
-                else:
-                    # No active clients - events are not expected
-                    print("[WS_MONITOR] No active clients - event monitoring idle")
-                    sys.stdout.flush()
-            except asyncio.CancelledError:
-                print("[WS_MONITOR] Monitor task cancelled")
-                sys.stdout.flush()
-                break
-            except Exception as e:
-                print(f"[WS_MONITOR] Monitor error: {e}")
-                sys.stdout.flush()
-
-    async def on_error(self, message):
-        print(f" on_error - executed - {message}")
-        sys.stdout.flush()
-        self._update_event_timestamp()
 
     async def on_message(self, message):
-        self._update_event_timestamp()  # Track that we received an event
         payload = message.json()
         message_type: str = payload["type"]
         
@@ -1022,6 +914,7 @@ class Connector:
                 sys.stdout.flush()
             
             if message["event"] == "livestream audio data":
+                self._update_event_timestamp()
                 # Signal that audio data is flowing - ready to accept connections
                 if not self.audio_thread.ready_to_accept.is_set():
                     self.audio_thread.ready_to_accept.set()
@@ -1054,6 +947,7 @@ class Connector:
                             pass
             
             if message["event"] == "livestream video data":
+                self._update_event_timestamp()
                 # Signal that video data is flowing - ready to accept connections
                 if not self.video_thread.ready_to_accept.is_set():
                     self.video_thread.ready_to_accept.set()
@@ -1071,6 +965,16 @@ class Connector:
                     if chunk:
                         self._update_video_codec_cache(chunk, codec)
                         is_idr = self._is_idr_frame(chunk)
+
+                        # Once decoder parameters are complete, waiting clients no
+                        # longer need to wait for a future camera IDR interval.
+                        for thread in self.video_thread.my_threads:
+                            if thread.skip_non_idr:
+                                if self.prime_video_queue(thread.queue):
+                                    thread.skip_non_idr = False
+                                    print("[VIDEO] Waiting client primed from live SPS/PPS")
+                                    sys.stdout.flush()
+
                         if is_idr:
                             # Check if any thread is still waiting for an IDR
                             any_waiting = any(thread.skip_non_idr for thread in self.video_thread.my_threads)
@@ -1140,6 +1044,54 @@ class Connector:
                     print(f"Error restarting livestream after error: {e}")
                     sys.stdout.flush()
 
+    def _update_event_timestamp(self):
+        self.last_event_time = time.time()
+
+    async def _report_event_statistics(self) -> None:
+        while not self.run_event.is_set():
+            await asyncio.sleep(30)
+            elapsed = time.time() - self.event_stats_start_time
+            video_rate = self.event_stats_video_count / elapsed if elapsed > 0 else 0
+            audio_rate = self.event_stats_audio_count / elapsed if elapsed > 0 else 0
+            print(f"[WS_STATS] {self.event_stats_video_count} video frames ({video_rate:.1f}/s), {self.event_stats_audio_count} audio frames ({audio_rate:.1f}/s) in {elapsed:.0f}s")
+            sys.stdout.flush()
+            self.event_stats_video_count = 0
+            self.event_stats_audio_count = 0
+            self.event_stats_start_time = time.time()
+
+    async def _monitor_websocket_health(self) -> None:
+        while not self.run_event.is_set():
+            await asyncio.sleep(5)
+
+            if hasattr(self, "video_thread") and self.video_thread:
+                self.video_thread.update_threads()
+            if hasattr(self, "audio_thread") and self.audio_thread:
+                self.audio_thread.update_threads()
+
+            has_video_clients = hasattr(self, "video_thread") and self.video_thread and len(self.video_thread.queues) > 0
+            has_audio_clients = hasattr(self, "audio_thread") and self.audio_thread and len(self.audio_thread.queues) > 0
+            time_since_media = time.time() - self.last_event_time
+
+            if (has_video_clients or has_audio_clients) and time_since_media > self.ws_event_timeout_seconds:
+                now = time.time()
+                if now - self.last_livestream_restart < 15:
+                    continue
+
+                print(f"[WS_MONITOR] No media events for {time_since_media:.1f}s; restarting livestream")
+                sys.stdout.flush()
+                self.last_livestream_restart = now
+
+                try:
+                    await self._stop_livestream()
+                    await asyncio.sleep(1.0)
+                    self.last_livestream_start = 0
+                    self.livestream_active = False
+                    await self._start_livestream()
+                    self.last_event_time = time.time()
+                except Exception as e:
+                    print(f"[WS_MONITOR] Livestream restart failed: {e}")
+                    sys.stdout.flush()
+
 # Websocket connector
 c = Connector(run_event)
 
@@ -1201,7 +1153,8 @@ async def init_websocket() -> None:
                 sys.stdout.flush()
                 # Wait until websocket closes (callback sets the event) or we are asked to stop
                 if c.ws_closed_event is not None:
-                    await c.ws_closed_event.wait()
+                    while not c.ws_closed_event.is_set() and not run_event.is_set():
+                        await asyncio.sleep(0.2)
                     print("[WS_INIT] Websocket close event received")
                     sys.stdout.flush()
                 else:
