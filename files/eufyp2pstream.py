@@ -294,7 +294,6 @@ class ClientRecvThread(threading.Thread):
         try:
             curr_packet = bytearray() 
             no_data = 0
-            last_send_time = time.time()
             total_bytes_received = 0
             packets_sent = 0
             
@@ -316,16 +315,40 @@ class ClientRecvThread(threading.Thread):
                             if packets_sent == 0:
                                 print(f"[BACKCHANNEL] First data received! {len(data)} bytes")
                                 sys.stdout.flush()
-                            
-                            # Send packets at regular intervals or when buffer is large enough
-                            current_time = time.time()
-                            if len(curr_packet) >= 1600 or (current_time - last_send_time >= 0.1 and len(curr_packet) > 0):
-                                print(f"[BACKCHANNEL] Sending {len(curr_packet)} bytes to camera (packet #{packets_sent + 1}, total received: {total_bytes_received})")
-                                sys.stdout.flush()
-                                self.connector.schedule_send_talkback_data(list(bytes(curr_packet)))
-                                curr_packet = bytearray()
-                                last_send_time = current_time
+
+                            # TCP reads can split ADTS frames; send only complete frames
+                            # because each buffer is forwarded as a separate talkback command.
+                            while len(curr_packet) >= 7:
+                                if curr_packet[0] != 0xFF or (curr_packet[1] & 0xF6) != 0xF0:
+                                    sync_index = curr_packet.find(b"\xff", 1)
+                                    if sync_index < 0:
+                                        curr_packet.clear()
+                                    else:
+                                        del curr_packet[:sync_index]
+                                    continue
+
+                                header_length = 7 if curr_packet[1] & 0x01 else 9
+                                frame_length = (
+                                    ((curr_packet[3] & 0x03) << 11)
+                                    | (curr_packet[4] << 3)
+                                    | ((curr_packet[5] & 0xE0) >> 5)
+                                )
+                                if frame_length < header_length:
+                                    del curr_packet[0]
+                                    continue
+                                if len(curr_packet) < frame_length:
+                                    break
+
+                                frame = bytes(curr_packet[:frame_length])
+                                del curr_packet[:frame_length]
+                                self.connector.schedule_send_talkback_data(list(frame))
                                 packets_sent += 1
+                                if packets_sent == 1 or packets_sent % 50 == 0:
+                                    print(
+                                        f"[BACKCHANNEL] Sent {packets_sent} complete AAC frames "
+                                        f"({frame_length} bytes in latest frame, {total_bytes_received} bytes received)"
+                                    )
+                                    sys.stdout.flush()
                         else:
                             # Connection closed
                             print(f"[BACKCHANNEL] Connection closed by peer (total: {total_bytes_received} bytes, {packets_sent} packets)")
@@ -333,14 +356,6 @@ class ClientRecvThread(threading.Thread):
                             break
                     else:
                         no_data += 1
-                        # Send any remaining data if idle for a bit
-                        if len(curr_packet) > 0 and time.time() - last_send_time >= 0.2:
-                            print(f"[BACKCHANNEL] Sending remaining {len(curr_packet)} bytes (timeout)")
-                            sys.stdout.flush()
-                            self.connector.schedule_send_talkback_data(list(bytes(curr_packet)))
-                            curr_packet = bytearray()
-                            last_send_time = time.time()
-                            packets_sent += 1
                     
                     if no_data >= 30:  # 30 seconds with no data
                         print(f"[BACKCHANNEL] 30 seconds idle (total: {total_bytes_received} bytes, {packets_sent} packets)")

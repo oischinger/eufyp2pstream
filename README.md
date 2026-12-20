@@ -23,10 +23,10 @@ streams:
   doorbell:
     - "exec:ffmpeg -hide_banner -loglevel error -f h264 -fpsprobesize 0 -probesize 32 -analyzeduration 0 -fflags +discardcorrupt+nobuffer -flags low_delay -i tcp://127.0.0.1:63336?timeout=100000000 -c:v copy -an -sn -dn -f nut -write_index 0 -#backchannel=0"
     - "exec:ffmpeg -hide_banner -loglevel error -f aac -probesize 32 -analyzeduration 0 -fflags +discardcorrupt+nobuffer -flags low_delay -i tcp://127.0.0.1:63337 -c:a libopus -application:a lowdelay -ar 48000 -ac 2 -vn -sn -dn -f nut -write_index 0 -#backchannel=0"
-    - "exec:ffmpeg -fflags nobuffer -f alaw -ar 8000 -i pipe: -vn -sn -dn -c:a aac -b:a 24k -ar 16k -ac 2 -f adts tcp://127.0.0.1:63338#backchannel=1#killsignal=15#killtimeout=3"
+    - "exec:ffmpeg -fflags nobuffer -f nut -i pipe: -vn -sn -dn -c:a aac -b:a 24k -ar 16k -ac 2 -f adts tcp://127.0.0.1:63338#backchannel=1#format=nut#audio=pcma/8000#killsignal=15#killtimeout=3"
 ```
 
-This example assumes the camera sends H.264 video and AAC audio. It starts three FFmpeg processes: one copies video from the add-on, one converts audio to Opus for WebRTC, and one sends talkback audio to the add-on. The video and audio entries disable backchannel discovery because talkback uses the separate third entry.
+This example assumes the camera sends H.264 video and AAC audio. It starts three FFmpeg processes: one copies video from the add-on, one converts audio to Opus for WebRTC, and one sends talkback audio to the add-on. The video and audio entries disable backchannel discovery because talkback uses the separate third entry. The talkback entry explicitly requests PCMA at 8 kHz in a NUT container, then FFmpeg converts it to AAC/ADTS for the add-on. This matches current go2rtc backchannel framing; do not read this stdin as raw A-law.
 
 These are `exec:` sources, so the FFmpeg options are passed directly in the command. Keep input format and probe options before `-i`; keep output codec and container options after it. Do not add `input_flags` or `output_flags` fragments to these commands.
 
