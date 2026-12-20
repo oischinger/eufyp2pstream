@@ -16,14 +16,27 @@ Open the [Addon's WebUI](https://my.home-assistant.io/redirect/supervisor_ingres
 
 ## Setting up a camera in go2RTC
 
-Go to the go2RTC Webui and select `Config`. Enter a new configuration for the Eufy camera:
-```
+Go to the go2RTC WebUI and select `Config`. Add a stream using this example:
+
+```yaml
 streams:
   doorbell:
-    - exec:ffmpeg -thread_queue_size 512 -an -sn -dn -analyzeduration 1200000 -f h264 -fflags +discardcorrupt+nobuffer -flags low_delay -i tcp://127.0.0.1:63336?timeout=100000000 -thread_queue_size 512 -vn -sn -dn -analyzeduration 1200000 -fflags +discardcorrupt+nobuffer -flags low_delay -i tcp://127.0.0.1:63337?timeout=100000000 -preset ultrafast -tune zerolatency -sc_threshold 0 -fflags genpts+nobuffer+flush_packets -map 0:v -map 1:a -preset ultrafast -c:a opus -application lowdelay -frame_duration 20 -codec:v copy -tune zerolatency -movflags +faststart -g 15 -r 15 -strict -2 -rtsp_transport tcp -f rtsp {output}
+    - "exec:ffmpeg -hide_banner -loglevel error -f h264 -fpsprobesize 0 -probesize 32 -analyzeduration 0 -fflags +discardcorrupt+nobuffer -flags low_delay -i tcp://127.0.0.1:63336?timeout=100000000 -c:v copy -an -sn -dn -f nut -write_index 0 -#backchannel=0"
+    - "exec:ffmpeg -hide_banner -loglevel error -f aac -probesize 32 -analyzeduration 0 -fflags +discardcorrupt+nobuffer -flags low_delay -i tcp://127.0.0.1:63337 -c:a libopus -application:a lowdelay -ar 48000 -ac 2 -vn -sn -dn -f nut -write_index 0 -#backchannel=0"
     - "exec:ffmpeg -fflags nobuffer -f alaw -ar 8000 -i pipe: -vn -sn -dn -c:a aac -b:a 24k -ar 16k -ac 2 -f adts tcp://127.0.0.1:63338#backchannel=1#killsignal=15#killtimeout=3"
 ```
-This configures two ffmpeg processes. The first one is for video+audio, the second one is for Talkback.
+
+This example assumes the camera sends H.264 video and AAC audio. It starts three FFmpeg processes: one copies video from the add-on, one converts audio to Opus for WebRTC, and one sends talkback audio to the add-on. The video and audio entries disable backchannel discovery because talkback uses the separate third entry.
+
+These are `exec:` sources, so the FFmpeg options are passed directly in the command. Keep input format and probe options before `-i`; keep output codec and container options after it. Do not add `input_flags` or `output_flags` fragments to these commands.
+
+The add-on listens on TCP ports `63336` (video), `63337` (audio), and `63338` (talkback), and publishes these ports through Home Assistant. The example uses `127.0.0.1`; this works only if that address from the go2rtc add-on can reach the published ports. If the add-ons use separate network namespaces, replace `127.0.0.1` with an address reachable from go2rtc, such as the Home Assistant host address. Keep the port numbers matched to the add-on configuration.
+
+If the add-on logs report a different video or audio codec, update the corresponding FFmpeg input format after `-f` (for example, use `hevc` instead of `h264` for H.265 video). The `-f` format option must stay before its `-i` input URL. Keep `-c:v copy` to avoid re-encoding video; the audio command deliberately encodes AAC to Opus. Copying HEVC only works if the go2rtc/WebRTC client supports that codec; otherwise, configure a video transcode to H.264.
+
+After saving the stream, restart or reload go2rtc. Check its FFmpeg logs: the video command should show `-f h264` before `-i` and `-c:v copy`; the audio command should show `-f aac` before `-i` and `-c:a libopus`. Check the add-on logs for a TCP client connection and the first video/audio media events if the stream does not start.
+
+The stream key (`doorbell` above) is the name to use in the WebRTC card's `url` setting.
 
 # References
 This project is inspired by:
