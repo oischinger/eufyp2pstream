@@ -148,6 +148,7 @@ class ClientAcceptThread(threading.Thread):
                 client_sock, client_addr = self.socket.accept()
                 print("New connection added: ", client_addr, " for ", self.name)
                 sys.stdout.flush()
+                self.connector.note_client_connected(self.name)
 
                 if self.name == "BackChannel":
                     # Only manage talkback lifecycle when a client actually connects
@@ -203,6 +204,7 @@ class ClientSendThread(threading.Thread):
         self.connector = connector
         self.serialno = serialno
         self._last_send_error_log = 0.0
+        self._first_video_payload_logged = False
         self.skip_non_idr = False  # Will be set by connector if needed
         print(f"[{self.name}] ClientSendThread created, skip_non_idr={self.skip_non_idr}")
         sys.stdout.flush()
@@ -236,6 +238,12 @@ class ClientSendThread(threading.Thread):
                         else:
                             payload = pending_item
                         self.client_sock.sendall(bytearray(payload))
+                        if self.name == "Video" and not self._first_video_payload_logged:
+                            self.connector.log_startup_milestone(
+                                "first video payload sent to go2rtc",
+                                "first_video_payload",
+                            )
+                            self._first_video_payload_logged = True
                         pending_item = None
                     except (BrokenPipeError, ConnectionResetError, OSError) as e:
                         now = time.time()
@@ -398,11 +406,13 @@ class Connector:
         self.loop = None
         self.ws_closed_event: Optional[asyncio.Event] = None
         self.livestream_active = False
+        self.livestream_starting = False
         self.talkback_active = False
         # IMPORTANT: create asyncio primitives only once we have a running loop (Py3.9 safety)
         self.livestream_lock: Optional[asyncio.Lock] = None
         self.talkback_lock: Optional[asyncio.Lock] = None
         self.last_livestream_start = 0
+        self.livestream_start_retries = 0
         self.last_talkback_start = 0
 
         # Codec/cache for improving first-frame decode on new TCP clients
@@ -423,6 +433,8 @@ class Connector:
         self.livestream_started_at = 0.0
         self.ws_event_timeout_seconds = 45
         self.last_livestream_restart = 0.0
+        self.startup_log_lock = threading.Lock()
+        self.startup_milestones: set[str] = set()
         
         # Event statistics for logging
         self.event_stats_video_count = 0
@@ -471,6 +483,49 @@ class Connector:
             self.livestream_lock = asyncio.Lock()
         if self.talkback_lock is None:
             self.talkback_lock = asyncio.Lock()
+
+    def note_client_connected(self, name: str) -> None:
+        with self.startup_log_lock:
+            if not self.livestream_active and not self.livestream_starting and not self._has_livestream_clients():
+                self.livestream_started_at = time.monotonic()
+                self.startup_milestones.clear()
+                self.livestream_start_retries = 0
+        self.log_startup_milestone(
+            f"{name} TCP client connected",
+            f"{name.lower()}_tcp_connected",
+        )
+
+    def log_startup_milestone(self, label: str, key: str) -> None:
+        with self.startup_log_lock:
+            if key in self.startup_milestones:
+                return
+            self.startup_milestones.add(key)
+            started_at = self.livestream_started_at
+        if started_at:
+            elapsed = time.monotonic() - started_at
+            print(f"[STARTUP] {label} at +{elapsed:.3f}s")
+        else:
+            print(f"[STARTUP] {label} (no active start timer)")
+        sys.stdout.flush()
+
+    def _has_livestream_clients(self) -> bool:
+        has_video_clients = hasattr(self, "video_thread") and bool(self.video_thread.queues)
+        has_audio_clients = hasattr(self, "audio_thread") and bool(self.audio_thread.queues)
+        return has_video_clients or has_audio_clients
+
+    def _schedule_livestream_retry(self) -> None:
+        if self.livestream_start_retries >= 2 or not self._has_livestream_clients():
+            return
+        self.livestream_start_retries += 1
+        retry_number = self.livestream_start_retries
+        print(f"[LIVESTREAM] Scheduling retry {retry_number}/2 after rejected START")
+        sys.stdout.flush()
+        asyncio.create_task(self._retry_livestream_start())
+
+    async def _retry_livestream_start(self) -> None:
+        await asyncio.sleep(1.0)
+        if self.ws and not self.run_event.is_set() and self._has_livestream_clients():
+            await self._start_livestream()
 
     # Thread-safe scheduling methods
     def schedule_start_livestream(self):
@@ -653,15 +708,20 @@ class Connector:
         assert self.livestream_lock is not None
 
         async with self.livestream_lock:
-            current_time = time.time()
+            current_time = time.monotonic()
             # Debounce - don't start if we recently started
-            if self.livestream_active or (current_time - self.last_livestream_start) < 0.25:
+            if self.livestream_active or self.livestream_starting or (current_time - self.last_livestream_start) < 0.25:
                 print(f"[LIVESTREAM] Start debounced (active={self.livestream_active})")
                 sys.stdout.flush()
                 return
             
             self.livestream_active = True
+            self.livestream_starting = True
             self.last_livestream_start = current_time
+            if not self.livestream_started_at:
+                with self.startup_log_lock:
+                    if not self.livestream_started_at:
+                        self.livestream_started_at = current_time
             msg = START_P2P_LIVESTREAM_MESSAGE.copy()
             msg["serialNumber"] = self.serialno
             try:
@@ -670,10 +730,13 @@ class Connector:
                 await self.ws.send_message(json.dumps(msg))
                 print(f"[LIVESTREAM] START command sent successfully")
                 sys.stdout.flush()
+                self.log_startup_milestone("START command sent", "start_command_sent")
             except Exception as e:
                 print(f"[LIVESTREAM] Error starting livestream: {e}")
                 sys.stdout.flush()
                 self.livestream_active = False
+                self.livestream_starting = False
+                self._schedule_livestream_retry()
 
     async def _stop_livestream(self):
         if not self.ws or not self.serialno:
@@ -690,6 +753,7 @@ class Connector:
                 return
             
             self.livestream_active = False
+            self.livestream_starting = False
             msg = STOP_P2P_LIVESTREAM_MESSAGE.copy()
             msg["serialNumber"] = self.serialno
             try:
@@ -698,6 +762,10 @@ class Connector:
                 await self.ws.send_message(json.dumps(msg))
                 print(f"[LIVESTREAM] STOP command sent successfully")
                 sys.stdout.flush()
+                with self.startup_log_lock:
+                    self.livestream_started_at = 0.0
+                    self.startup_milestones.clear()
+                self.livestream_start_retries = 0
             except Exception as e:
                 print(f"[LIVESTREAM] Error stopping livestream: {e}")
                 sys.stdout.flush()
@@ -868,12 +936,29 @@ class Connector:
                     assert self.livestream_lock is not None
                     async with self.livestream_lock:
                         self.livestream_active = True
+                        self.livestream_starting = False
+                        self.livestream_start_retries = 0
+                    self.log_startup_milestone("START accepted by websocket service", "start_accepted")
+                else:
+                    self._ensure_async_primitives()
+                    assert self.livestream_lock is not None
+                    async with self.livestream_lock:
+                        self.livestream_active = False
+                        self.livestream_starting = False
+                    print(f"[LIVESTREAM] START rejected: {payload}")
+                    sys.stdout.flush()
+                    self._schedule_livestream_retry()
             elif message_id == "stop_livestream":
                 if payload.get("success"):
                     self._ensure_async_primitives()
                     assert self.livestream_lock is not None
                     async with self.livestream_lock:
                         self.livestream_active = False
+                        self.livestream_starting = False
+                    with self.startup_log_lock:
+                        self.livestream_started_at = 0.0
+                        self.startup_milestones.clear()
+                    self.livestream_start_retries = 0
             elif message_id == "start_talkback":
                 if payload.get("success"):
                     self._ensure_async_primitives()
@@ -915,6 +1000,7 @@ class Connector:
             
             if message["event"] == "livestream audio data":
                 self._update_event_timestamp()
+                self.log_startup_milestone("first audio media received", "first_audio_media")
                 # Signal that audio data is flowing - ready to accept connections
                 if not self.audio_thread.ready_to_accept.is_set():
                     self.audio_thread.ready_to_accept.set()
@@ -948,6 +1034,7 @@ class Connector:
             
             if message["event"] == "livestream video data":
                 self._update_event_timestamp()
+                self.log_startup_milestone("first video media received", "first_video_media")
                 # Signal that video data is flowing - ready to accept connections
                 if not self.video_thread.ready_to_accept.is_set():
                     self.video_thread.ready_to_accept.set()
@@ -965,6 +1052,8 @@ class Connector:
                     if chunk:
                         self._update_video_codec_cache(chunk, codec)
                         is_idr = self._is_idr_frame(chunk)
+                        if is_idr:
+                            self.log_startup_milestone("first video IDR received", "first_video_idr")
 
                         # Once decoder parameters are complete, waiting clients no
                         # longer need to wait for a future camera IDR interval.
@@ -1045,7 +1134,7 @@ class Connector:
                     sys.stdout.flush()
 
     def _update_event_timestamp(self):
-        self.last_event_time = time.time()
+        self.last_event_time = time.monotonic()
 
     async def _report_event_statistics(self) -> None:
         while not self.run_event.is_set():
@@ -1070,10 +1159,11 @@ class Connector:
 
             has_video_clients = hasattr(self, "video_thread") and self.video_thread and len(self.video_thread.queues) > 0
             has_audio_clients = hasattr(self, "audio_thread") and self.audio_thread and len(self.audio_thread.queues) > 0
-            time_since_media = time.time() - self.last_event_time
+            latest_activity = max(self.last_event_time, self.livestream_started_at)
+            time_since_media = time.monotonic() - latest_activity if latest_activity else 0.0
 
             if (has_video_clients or has_audio_clients) and time_since_media > self.ws_event_timeout_seconds:
-                now = time.time()
+                now = time.monotonic()
                 if now - self.last_livestream_restart < 15:
                     continue
 
@@ -1086,8 +1176,10 @@ class Connector:
                     await asyncio.sleep(1.0)
                     self.last_livestream_start = 0
                     self.livestream_active = False
+                    self.livestream_starting = False
                     await self._start_livestream()
-                    self.last_event_time = time.time()
+                    self.livestream_started_at = time.monotonic()
+                    self.last_event_time = self.livestream_started_at
                 except Exception as e:
                     print(f"[WS_MONITOR] Livestream restart failed: {e}")
                     sys.stdout.flush()
@@ -1126,7 +1218,7 @@ async def init_websocket() -> None:
                 sys.stdout.flush()
                 
                 # Reset event timestamp on successful connection
-                c.last_event_time = time.time()
+                c.last_event_time = time.monotonic()
                 
                 # Start the event monitor (will detect stale connections)
                 if c.ws_monitor_task is None or c.ws_monitor_task.done():
