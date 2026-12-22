@@ -448,6 +448,12 @@ class Connector:
         self.livestream_started_at = 0.0
         self.ws_event_timeout_seconds = 45
         self.last_livestream_restart = 0.0
+        self.stall_recovery_attempts = 0
+        self.stall_recovery_allowed_at = 0.0
+        self.stall_recovery_cooldown_until = 0.0
+        self.max_stall_recovery_attempts = 3
+        self.stall_recovery_delays = (60.0, 120.0, 240.0)
+        self.stall_recovery_cooldown_seconds = 300.0
         self.startup_log_lock = threading.Lock()
         self.startup_milestones: set[str] = set()
         
@@ -1119,13 +1125,17 @@ class Connector:
                             pass
             
             if message["event"] == "livestream error":
-                print("Livestream Error - attempting restart!")
+                print("Livestream Error - recovery will use stalled-stream backoff")
                 sys.stdout.flush()
                 self._ensure_async_primitives()
                 assert self.livestream_lock is not None
                 async with self.livestream_lock:
                     self.livestream_active = False
-                    # Reset ready flags so threads wait for new data
+                    self.livestream_starting = False
+                    # Trigger the health monitor's timeout path without bypassing
+                    # its retry limit and cooldown.
+                    self.last_event_time = time.monotonic() - self.ws_event_timeout_seconds
+                    self.livestream_started_at = 0.0
                     try:
                         if hasattr(self, "video_thread") and self.video_thread:
                             self.video_thread.ready_to_accept.clear()
@@ -1150,6 +1160,12 @@ class Connector:
 
     def _update_event_timestamp(self):
         self.last_event_time = time.monotonic()
+        if self.stall_recovery_attempts or self.stall_recovery_cooldown_until:
+            print("[WS_MONITOR] Media recovered; resetting stalled-stream recovery state")
+            sys.stdout.flush()
+            self.stall_recovery_attempts = 0
+            self.stall_recovery_allowed_at = 0.0
+            self.stall_recovery_cooldown_until = 0.0
 
     async def _report_event_statistics(self) -> None:
         while not self.run_event.is_set():
@@ -1179,25 +1195,54 @@ class Connector:
 
             if (has_video_clients or has_audio_clients) and time_since_media > self.ws_event_timeout_seconds:
                 now = time.monotonic()
-                if now - self.last_livestream_restart < 15:
+                if now < self.stall_recovery_cooldown_until:
                     continue
 
-                print(f"[WS_MONITOR] No media events for {time_since_media:.1f}s; restarting livestream")
+                if self.stall_recovery_attempts >= self.max_stall_recovery_attempts:
+                    print(
+                        f"[WS_MONITOR] Stalled stream did not recover after "
+                        f"{self.stall_recovery_attempts} attempts; stopping and cooling down "
+                        f"for {self.stall_recovery_cooldown_seconds:.0f}s"
+                    )
+                    sys.stdout.flush()
+                    self.stall_recovery_cooldown_until = now + self.stall_recovery_cooldown_seconds
+                    self.stall_recovery_allowed_at = self.stall_recovery_cooldown_until
+                    self.stall_recovery_attempts = 0
+                    await self._stop_livestream()
+                    self.last_event_time = now
+                    self.livestream_started_at = now
+                    continue
+
+                if now < self.stall_recovery_allowed_at:
+                    continue
+
+                attempt = self.stall_recovery_attempts + 1
+                delay_after_restart = self.stall_recovery_delays[attempt - 1]
+                print(
+                    f"[WS_MONITOR] No media events for {time_since_media:.1f}s; "
+                    f"restarting livestream (attempt {attempt}/{self.max_stall_recovery_attempts})"
+                )
                 sys.stdout.flush()
                 self.last_livestream_restart = now
+                self.stall_recovery_attempts = attempt
 
                 try:
                     await self._stop_livestream()
-                    await asyncio.sleep(1.0)
+                    # Avoid repeatedly hammering a rejected/stuck P2P session.
+                    await asyncio.sleep(5.0)
+                    if self.run_event.is_set():
+                        continue
                     self.last_livestream_start = 0
                     self.livestream_active = False
                     self.livestream_starting = False
                     await self._start_livestream()
                     self.livestream_started_at = time.monotonic()
                     self.last_event_time = self.livestream_started_at
+                    self.stall_recovery_allowed_at = time.monotonic() + delay_after_restart
                 except Exception as e:
                     print(f"[WS_MONITOR] Livestream restart failed: {e}")
                     sys.stdout.flush()
+                    self.stall_recovery_allowed_at = time.monotonic() + delay_after_restart
 
 # Websocket connector
 c = Connector(run_event)
